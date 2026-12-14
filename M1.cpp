@@ -178,7 +178,7 @@ def solve_case(tc):
 
 
 def main():
-    in_path = sys.argv[1] if len(sys.argv) > 1 else "Milestone1_input(1).json"
+    in_path = sys.argv[1] if len(sys.argv) > 1 else "Milestone1_input.json"
     out_path = sys.argv[2] if len(sys.argv) > 2 else "output.json"
     cases = load_cases(in_path)
     results = [solve_case(tc) for tc in cases]
@@ -192,4 +192,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main() 
+    main()
