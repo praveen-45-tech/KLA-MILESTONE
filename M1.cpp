@@ -1,184 +1,195 @@
+import sys
+import json
 import math
 
-SQRT3 = 1.73205080756887729352
-EPS = 1e-9
+SQRT3 = math.sqrt(3.0)
+S = SQRT3 / 2.0
+HIT_EPS = 1e-7
 
-TEST_CASES = [
-    {
-        "side": 10.0,
-        "stage_error": 1.2,
-        "coverage_target": 80.0,
-        "care_areas": [
-            [0.0, 0.0, 4.0, 4.0],
-            [10.0, 0.0, 4.0, 4.0],
-            [19.0, 0.0, 4.0, 4.0],
-            [11.0, 30.0, 4.0, 4.0]
-        ]
-    }
-]
 
-def is_point_in_hex(px, py, cx, cy, a):
-    dx = abs(px - cx)
-    dy = abs(py - cy)
-    if dx > a or dy > (SQRT3 * 0.5) * a:
+def load_cases(path):
+    with open(path, "r", encoding="utf-8") as f:
+        text = f.read()
+    cases = []
+    depth = 0
+    start = None
+    for i, ch in enumerate(text):
+        if ch == "{":
+            if depth == 0:
+                start = i
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0 and start is not None:
+                cases.append(json.loads(text[start:i + 1]))
+                start = None
+    return cases
+
+
+def hex_hits(cx, cy, a, x0, y0, x1, y1):
+    if x1 <= cx - a + HIT_EPS or x0 >= cx + a - HIT_EPS:
         return False
-    return (SQRT3 * dx + dy) <= (SQRT3 * a + EPS)
+    h2 = S * a
+    if y1 <= cy - h2 + HIT_EPS or y0 >= cy + h2 - HIT_EPS:
+        return False
+    p = cx * S + cy * 0.5
+    if x1 * S + y1 * 0.5 <= p - h2 + HIT_EPS or x0 * S + y0 * 0.5 >= p + h2 - HIT_EPS:
+        return False
+    q = -cx * S + cy * 0.5
+    if -x0 * S + y1 * 0.5 <= q - h2 + HIT_EPS or -x1 * S + y0 * 0.5 >= q + h2 - HIT_EPS:
+        return False
+    return True
 
-def run_greedy_grid(care_areas, a_eff, ox, oy, sample_points, point_weights, target_area):
-    num_points = len(sample_points)
-    dx = 1.5 * a_eff
-    dy = SQRT3 * a_eff
 
-    candidates = []
-    seen_hex = set()
+def lattice_cells(rects, a, ox, oy):
+    dx = 1.5 * a
+    dy = SQRT3 * a
+    h2 = dy / 2.0
+    found = set()
+    for x0, y0, x1, y1 in rects:
+        c0 = math.ceil((x0 - a - ox) / dx)
+        c1 = math.floor((x1 + a - ox) / dx)
+        for c in range(c0, c1 + 1):
+            cx = ox + c * dx
+            par = h2 if (c & 1) else 0.0
+            r0 = math.ceil((y0 - h2 - oy - par) / dy)
+            r1 = math.floor((y1 + h2 - oy - par) / dy)
+            for r in range(r0, r1 + 1):
+                if (c, r) in found:
+                    continue
+                if hex_hits(cx, oy + par + r * dy, a, x0, y0, x1, y1):
+                    found.add((c, r))
+    return found
 
-    for r in care_areas:
-        rx, ry, rw, rh = float(r[0]), float(r[1]), float(r[2]), float(r[3])
-        col_min = math.floor((rx - ox - a_eff) / dx) - 1
-        col_max = math.ceil((rx + rw - ox + a_eff) / dx) + 1
-        row_min = math.floor((ry - oy - dy) / dy) - 1
-        row_max = math.ceil((ry + rh - oy + dy) / dy) + 1
 
-        for c in range(col_min, col_max + 1):
-            for row in range(row_min, row_max + 1):
-                if (c, row) not in seen_hex:
-                    seen_hex.add((c, row))
-                    cx = ox + c * dx
-                    cy = oy + row * dy + ((0.5 * dy) if (c % 2 != 0) else 0.0)
-                    candidates.append((cx, cy))
+def best_lattice(rects, a):
+    dx = 1.5 * a
+    dy = SQRT3 * a
+    h2 = dy / 2.0
+    area = sum((r[2] - r[0]) * (r[3] - r[1]) for r in rects)
+    est = area / (1.5 * SQRT3 * a * a) + 4 * len(rects)
+    budget = int(max(12, min(300, 300000 / max(est, 1.0))))
 
-        if rw <= a_eff and rh <= dy:
-            candidates.append((rx + rw * 0.5, ry + rh * 0.5))
+    big = sorted(rects, key=lambda r: -(r[2] - r[0]) * (r[3] - r[1]))[:8]
+    anchors = []
+    for x0, y0, x1, y1 in big:
+        anchors.extend([
+            ((x0 + x1) / 2.0, (y0 + y1) / 2.0),
+            (x0, y0), (x1, y0), (x0, y1), (x1, y1),
+            (x0 + a, y0 + h2), (x1 - a, y0 + h2),
+            (x0 + a, y1 - h2), (x1 - a, y1 - h2),
+        ])
 
-    num_cands = len(candidates)
-    cand_covers = [[] for _ in range(num_cands)]
-    cand_gain = [0.0] * num_cands
+    bx = min(r[0] for r in rects)
+    by = min(r[1] for r in rects)
+    g = 8
+    grid = [(bx + i * 2 * dx / g, by + j * dy / g) for i in range(g) for j in range(g)]
 
-    for c_idx, (cx, cy) in enumerate(candidates):
-        gain = 0.0
-        covered_list = cand_covers[c_idx]
-        for p_idx, (px, py) in enumerate(sample_points):
-            if is_point_in_hex(px, py, cx, cy, a_eff):
-                covered_list.append(p_idx)
-                gain += point_weights[p_idx]
-        cand_gain[c_idx] = gain
+    na = min(len(anchors), budget // 2)
+    ng = max(1, budget - na)
+    step = max(1, len(grid) // ng)
+    cands = anchors[:na] + grid[::step][:ng]
 
-    selected_shots = []
-    point_covered = [False] * num_points
-    cand_used = [False] * num_cands
-    covered_area = 0.0
-
-    while covered_area < target_area and len(selected_shots) < 20000:
-        best_cand = -1
-        best_gain = 0.0
-
-        for c_idx in range(num_cands):
-            if not cand_used[c_idx] and cand_gain[c_idx] > best_gain + EPS:
-                best_gain = cand_gain[c_idx]
-                best_cand = c_idx
-
-        if best_cand == -1 or best_gain <= EPS:
+    best = None
+    seen = set()
+    for ox, oy in cands:
+        key = (round(ox, 6), round(oy, 6))
+        if key in seen:
+            continue
+        seen.add(key)
+        n = len(lattice_cells(rects, a, ox, oy))
+        if best is None or n < best[0]:
+            best = (n, ox, oy)
+        if n == 1:
             break
 
-        cand_used[best_cand] = True
-        cx, cy = candidates[best_cand]
-        selected_shots.append([round(cx, 6), round(cy, 6)])
+    if best[0] > 1 and est < 3000:
+        n, ox, oy = best
+        s = a / 8.0
+        dirs = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)]
+        rounds = 0
+        while s > a / 200.0 and rounds < 60:
+            rounds += 1
+            moved = False
+            for ddx, ddy in dirs:
+                m = len(lattice_cells(rects, a, ox + ddx * s, oy + ddy * s))
+                if m < n:
+                    n, ox, oy = m, ox + ddx * s, oy + ddy * s
+                    moved = True
+                    break
+            if not moved:
+                s /= 2.0
+        best = (n, ox, oy)
+    return best[1], best[2]
 
-        for p_idx in cand_covers[best_cand]:
-            if not point_covered[p_idx]:
-                point_covered[p_idx] = True
-                covered_area += point_weights[p_idx]
 
-        for c_idx in range(num_cands):
-            if cand_used[c_idx] or cand_gain[c_idx] <= EPS:
-                continue
-            new_gain = 0.0
-            for p_idx in cand_covers[c_idx]:
-                if not point_covered[p_idx]:
-                    new_gain += point_weights[p_idx]
-            cand_gain[c_idx] = new_gain
+def make_clusters(rects, a):
+    n = len(rects)
+    parent = list(range(n))
 
-    return selected_shots
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i in range(n):
+        for j in range(i + 1, n):
+            p, q = rects[i], rects[j]
+            if p[0] - a <= q[2] + a and q[0] - a <= p[2] + a and p[1] - a <= q[3] + a and q[1] - a <= p[3] + a:
+                ri, rj = find(i), find(j)
+                if ri != rj:
+                    parent[ri] = rj
+
+    groups = {}
+    for i in range(n):
+        groups.setdefault(find(i), []).append(rects[i])
+    return list(groups.values())
+
 
 def solve_case(tc):
-    care_areas = tc.get("care_areas", [])
-    if not care_areas:
+    care = tc.get("care_areas", [])
+    if not care:
         return []
-
     side = float(tc["side"])
     stage_error = float(tc.get("stage_error", 0.0))
-    coverage_target = float(tc.get("coverage_target", 100.0))
+    a = side - (2.0 * stage_error) / SQRT3
+    if a <= 1e-9:
+        a = side * 0.1
 
-    a_eff = side - (2.0 * stage_error) / SQRT3
-    if a_eff <= EPS:
-        a_eff = side * 0.1
+    rects = []
+    for r in care:
+        x, y, w, h = float(r[0]), float(r[1]), float(r[2]), float(r[3])
+        if w > 0 and h > 0:
+            rects.append((x, y, x + w, y + h))
 
-    dy = SQRT3 * a_eff
+    dx = 1.5 * a
+    dy = SQRT3 * a
+    shots = []
+    for cluster in make_clusters(rects, a):
+        ox, oy = best_lattice(cluster, a)
+        for c, r in lattice_cells(cluster, a, ox, oy):
+            cx = ox + c * dx
+            cy = oy + r * dy + ((dy / 2.0) if (c & 1) else 0.0)
+            shots.append((round(cx, 6), round(cy, 6)))
 
-    sample_points = []
-    point_weights = []
+    shots = sorted(set(shots))
+    return [[x, y] for x, y in shots]
 
-    max_area = -1.0
-    anchor_x, anchor_y = float(care_areas[0][0]), float(care_areas[0][1])
-
-    for r in care_areas:
-        rx, ry, rw, rh = float(r[0]), float(r[1]), float(r[2]), float(r[3])
-        area = rw * rh
-        if area > max_area:
-            max_area = area
-            anchor_x, anchor_y = rx, ry
-
-        if rw <= a_eff and rh <= dy:
-            sample_points.append((rx + rw * 0.5, ry + rh * 0.5))
-            point_weights.append(area)
-        else:
-            nx = max(1, min(25, math.ceil(rw / (a_eff * 0.35))))
-            ny = max(1, min(25, math.ceil(rh / (dy * 0.35))))
-            cell_w = rw / nx
-            cell_h = rh / ny
-            cell_area = cell_w * cell_h
-
-            for i in range(nx):
-                px = rx + (i + 0.5) * cell_w
-                for j in range(ny):
-                    py = ry + (j + 0.5) * cell_h
-                    sample_points.append((px, py))
-                    point_weights.append(cell_area)
-
-    if not sample_points:
-        return []
-
-    total_area = sum(point_weights)
-    target_area = total_area * (coverage_target / 100.0) - EPS
-
-    offsets = [
-        (anchor_x, anchor_y),
-        (anchor_x + a_eff * 0.5, anchor_y + dy * 0.5),
-        (0.0, 0.0)
-    ]
-
-    best_shots = []
-    for idx, (ox, oy) in enumerate(offsets):
-        shots = run_greedy_grid(care_areas, a_eff, ox, oy, sample_points, point_weights, target_area)
-        if idx == 0 or (shots and len(shots) < len(best_shots)):
-            best_shots = shots
-        if len(care_areas) > 2000:
-            break
-
-    return best_shots
 
 def main():
-    results = [solve_case(tc) for tc in TEST_CASES]
+    in_path = sys.argv[1] if len(sys.argv) > 1 else "Milestone1_input(1).json"
+    out_path = sys.argv[2] if len(sys.argv) > 2 else "output.json"
+    cases = load_cases(in_path)
+    results = [solve_case(tc) for tc in cases]
+    with open(out_path, "w", encoding="utf-8") as out:
+        out.write("[\n")
+        for i, shots in enumerate(results):
+            body = ", ".join("[%.6f, %.6f]" % (x, y) for x, y in shots)
+            out.write("[" + body + "]" + ("," if i + 1 < len(results) else "") + "\n")
+        out.write("]\n")
+    print("Done: %d cases, shot counts: %s" % (len(results), [len(r) for r in results]))
 
-    print("[")
-    for i, shots in enumerate(results):
-        print("  [")
-        for j, (cx, cy) in enumerate(shots):
-            comma = "," if j + 1 < len(shots) else ""
-            print(f"    [{cx:.6f}, {cy:.6f}]{comma}")
-        comma = "," if i + 1 < len(results) else ""
-        print(f"  ]{comma}")
-    print("]")
 
 if __name__ == "__main__":
-    main()
+    main() 
